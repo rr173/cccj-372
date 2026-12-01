@@ -19,7 +19,10 @@ class HttpFixture:
     def __init__(self):
         self.tmpdir = tempfile.TemporaryDirectory()
         self.db_path = str(Path(self.tmpdir.name) / "test.db")
-        self.httpd = build_server(self.db_path, "127.0.0.1", 0)
+        # 银行 JSON 演示文件也放进临时目录，避免污染工程
+        self.bank_dir = str(Path(self.tmpdir.name) / "bank")
+        self.httpd = build_server(
+            self.db_path, "127.0.0.1", 0, bank_dir=self.bank_dir)
         self.port = self.httpd.server_address[1]
         self.base = f"http://127.0.0.1:{self.port}"
         self.thread = threading.Thread(
@@ -74,3 +77,31 @@ class HttpFixture:
 
     def start_trial(self):
         return self.post("/admin/trial/start")
+
+    def go_formal(self, partners, details):
+        """种子一份无违规数据并一路切到 FORMAL，返回 (partners, details)。"""
+        status, body = self.post("/admin/seed",
+                                 {"partners": partners, "details": details})
+        assert status == 200, body
+        status, body = self.start_trial()
+        assert status == 200, body
+        status, body = self.post("/admin/activate")
+        assert status == 200, body
+        return partners, details
+
+    def formal_two_payees(self):
+        """常用财务夹具：S1 下两个本店合作方 P1/P2，明细 1..4。
+
+        明细 -> 引用：1->P1, 2->P1, 3->P1, 4->P2；合作方/明细均为自增 id。
+        """
+        return self.go_formal(
+            partners=[
+                {"store": "S1", "partner_no": "P1", "name": "甲A"},
+                {"store": "S1", "partner_no": "P2", "name": "甲B"},
+            ],
+            details=[
+                {"store": "S1", "partner_no": "P1", "title": "d1"},
+                {"store": "S1", "partner_no": "P1", "title": "d2"},
+                {"store": "S1", "partner_no": "P1", "title": "d3"},
+                {"store": "S1", "partner_no": "P2", "title": "d4"},
+            ])

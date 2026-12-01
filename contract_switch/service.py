@@ -22,36 +22,15 @@ from collections import defaultdict
 from typing import Any, Callable
 
 from .db import connect, init_schema
+from .errors import Conflict, ContractError, NotFound, Unavailable
 
 LEGACY, TRIAL, FORMAL = "LEGACY", "TRIAL", "FORMAL"
 
 
-class ContractError(Exception):
-    """业务错误，映射为 HTTP 响应。"""
-
-    def __init__(self, code: str, message: str, status: int = 409,
-                 details: list[dict[str, Any]] | None = None):
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.status = status
-        self.details = details or []
-
-
-class NotFound(ContractError):
-    def __init__(self, message: str):
-        super().__init__("not_found", message, status=404)
-
-
-class Conflict(ContractError):
-    def __init__(self, code: str, message: str,
-                 details: list[dict[str, Any]] | None = None):
-        super().__init__(code, message, status=409, details=details)
-
-
-class Unavailable(ContractError):
-    def __init__(self, code: str, message: str):
-        super().__init__(code, message, status=400)
+__all__ = [
+    "ContractError", "NotFound", "Conflict", "Unavailable",
+    "LEGACY", "TRIAL", "FORMAL", "ContractService",
+]
 
 
 # ---------------------------------------------------------------- 内存工作副本
@@ -96,12 +75,16 @@ class _Detail:
 # ---------------------------------------------------------------- 主服务
 
 class ContractService:
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, bank_dir: str = "./data/bank"):
         self.conn = connect(db_path)
         init_schema(self.conn)
         # 所有写操作串行化；SQLite 本身也串行写，这把锁额外保证
         # "校验 + 快照更新 + 落库"整体原子。
         self._lock = threading.RLock()
+        # 财务服务复用同一个连接与同一把锁：合作方写入与付款流程
+        # 不可能交叉出现在两个事实版本里。
+        from .finance import FinanceService
+        self.finance = FinanceService(self.conn, self._lock, bank_dir)
 
     # ------------------------------------------------------------ 基础工具
 
@@ -398,7 +381,22 @@ class ContractService:
     def delete_partner(self, partner_id: int) -> None:
         def fn(partners: dict[int, _Partner],
                details: dict[int, _Detail]) -> None:
-            self._get_partner(partners, partner_id).deleted = True
+            self._get_partner(partners, partner_id)
+            # 财务留痕保护：登记过预付款或作为应付收款人的合作方不能物理删除，
+            # 否则付款归属与抵扣链会失去引用。
+            if self.conn.execute(
+                    "SELECT 1 FROM prepayment WHERE partner_id=? LIMIT 1",
+                    (partner_id,)).fetchone() is not None:
+                raise Conflict(
+                    "partner_in_use",
+                    f"合作方 {partner_id} 已登记预付款，不能删除")
+            if self.conn.execute(
+                    "SELECT 1 FROM payable WHERE payee_partner_id=? LIMIT 1",
+                    (partner_id,)).fetchone() is not None:
+                raise Conflict(
+                    "partner_in_use",
+                    f"合作方 {partner_id} 已被应付认定为收款人，不能删除")
+            partners[partner_id].deleted = True
         self._mutate(fn)
 
     def create_detail(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -433,7 +431,15 @@ class ContractService:
     def delete_detail(self, detail_id: int) -> None:
         def fn(partners: dict[int, _Partner],
                details: dict[int, _Detail]) -> None:
-            self._get_detail(details, detail_id).deleted = True
+            self._get_detail(details, detail_id)
+            # 已登记应付的明细是付款流程的事实凭据，不允许删除
+            if self.conn.execute(
+                    "SELECT 1 FROM payable WHERE detail_id=? LIMIT 1",
+                    (detail_id,)).fetchone() is not None:
+                raise Conflict(
+                    "detail_in_use",
+                    f"明细 {detail_id} 已登记应付，不能删除")
+            details[detail_id].deleted = True
         self._mutate(fn)
 
     def apply_change_set(self, body: dict[str, Any]) -> dict[str, Any]:

@@ -25,6 +25,17 @@
 
 整笔变更
   POST /changes                    批量改号/改引用/新建，按终态整体校验
+
+财务付款流程（仅 FORMAL 阶段开放写入口）
+  POST /finance/payables           按明细 ID 登记应付（收款人首次登记快照）
+  GET  /finance/payables           列全部应付及状态
+  POST /finance/prepayments        按到账单号登记可抵扣预付款
+  GET  /finance/prepayments        列预付款可用/在途/已抵扣
+  GET  /finance/prepayments/bills/{bill_no}
+  POST /finance/batches            提交批次号 + 明细 ID 组，生成批次与付款指令
+  GET  /finance/batches/{batch_no}                  取回批次（幂等）
+  GET  /finance/batches/{batch_no}/bank-request      取回发给银行的 JSON 请求
+  POST /finance/bank/callbacks     银行回传流水结果（单条或批量）
 """
 from __future__ import annotations
 
@@ -70,7 +81,8 @@ class _Handler(BaseHTTPRequestHandler):
                                 status=400)
         return data
 
-    def _run(self, fn: Callable[[], Any], status: int = 200) -> None:
+    def _run(self, fn: Callable[[], Any], status: int = 200,
+             status_fn: Callable[[Any], int] | None = None) -> None:
         try:
             result = fn()
         except ContractError as exc:
@@ -79,8 +91,9 @@ class _Handler(BaseHTTPRequestHandler):
                            "details": exc.details}},
                 exc.status)
             return
+        code = status_fn(result) if status_fn else status
         self._send_json(result if result is not None else {"status": "ok"},
-                        status)
+                        code)
 
     # ---------------------------------------------------------- 路由
 
@@ -161,6 +174,36 @@ class _Handler(BaseHTTPRequestHandler):
         if method == "POST" and path == "/changes":
             return self._run(lambda: svc.apply_change_set(data))
 
+        # --- 财务付款流程
+        fin = svc.finance
+        if method == "POST" and path == "/finance/payables":
+            return self._run(
+                lambda: fin.register_payable(data),
+                status_fn=lambda r: 201 if r.get("created") else 200)
+        if method == "GET" and path == "/finance/payables":
+            return self._run(fin.list_payables)
+        if method == "POST" and path == "/finance/prepayments":
+            return self._run(
+                lambda: fin.register_prepayment(data),
+                status_fn=lambda r: 201 if r.get("created") else 200)
+        m = match(r"/finance/prepayments/bills/([^/]+)")
+        if method == "GET" and m:
+            return self._run(lambda: fin.get_prepayment(m.group(1)))
+        if method == "GET" and path == "/finance/prepayments":
+            return self._run(fin.list_prepayments)
+        if method == "POST" and path == "/finance/batches":
+            return self._run(
+                lambda: fin.create_batch(data),
+                status_fn=lambda r: 201 if r.get("created") else 200)
+        m = match(r"/finance/batches/([^/]+)/bank-request")
+        if method == "GET" and m:
+            return self._run(lambda: fin.bank_request(m.group(1)))
+        m = match(r"/finance/batches/([^/]+)")
+        if method == "GET" and m:
+            return self._run(lambda: fin.get_batch(m.group(1)))
+        if method == "POST" and path == "/finance/bank/callbacks":
+            return self._run(lambda: fin.bank_callback(data))
+
         self._send_json(
             {"error": {"code": "not_found",
                        "message": f"没有匹配的路由: {method} {path}",
@@ -180,10 +223,18 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def build_server(db_path: str, host: str = "127.0.0.1",
-                 port: int = 8080) -> ThreadingHTTPServer:
-    service = ContractService(db_path)
+                 port: int = 8080,
+                 bank_dir: str = "./data/bank") -> ThreadingHTTPServer:
+    service = ContractService(db_path, bank_dir=bank_dir)
     handler = type("BoundHandler", (_Handler,), {"service": service})
-    httpd = ThreadingHTTPServer((host, port), handler)
+
+    class _Server(ThreadingHTTPServer):
+        # 默认 backlog 只有 5，并发开批/回传时大量短连接会撑爆监听队列
+        # 导致 Connection reset；放大到与并发压力匹配（须在 listen 前覆盖）。
+        request_queue_size = 128
+        daemon_threads = True
+
+    httpd = _Server((host, port), handler)
     httpd.service = service  # type: ignore[attr-defined]
     return httpd
 
@@ -194,12 +245,16 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="编号契约切换试行后端")
     parser.add_argument("--db", default="./data/contract.db",
                         help="SQLite 数据库路径（默认 ./data/contract.db）")
+    parser.add_argument("--bank-dir", default="./data/bank",
+                        help="银行交互 JSON 文件目录（默认 ./data/bank）")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
     args = parser.parse_args()
 
-    httpd = build_server(args.db, args.host, args.port)
+    httpd = build_server(args.db, args.host, args.port,
+                         bank_dir=args.bank_dir)
     print(f"服务已启动: http://{args.host}:{args.port}  数据库: {args.db}")
+    print(f"银行 JSON 目录: {args.bank_dir}")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
