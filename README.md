@@ -29,13 +29,16 @@
 python3 -m contract_switch --db ./data/demo.db --port 8080 \
     --bank-dir ./data/bank
 
-# 可复跑的业务测试（42 个，含并发争抢、重启持久化场景；-I 隔离环境，自动建临时库）
+# 可复跑的业务测试（70 个，含并发争抢、重启持久化、旧库升级场景；-I 隔离环境，自动建临时库）
 python3 -I -m unittest discover -s tests -v
 # 或
 bash run_tests.sh
 
 # 财务全流程演示（临时库起真实 HTTP 服务，含本地 JSON 银行请求/回传）
 python3 -I demo_finance.py
+
+# 银行对账全流程演示（拆扣/合扣/退款反序冲回/撤回改配/封账快照对比）
+python3 -I demo_reconciliation.py
 ```
 
 ## 财务付款流程（FORMAL 阶段开放）
@@ -91,6 +94,146 @@ payment_instruction(serial UNIQUE, batch_id, payable_id, amount,
 ```
 
 
+## 单账户银行对账流程（在现有付款服务之上新增）
+
+财务日结时用银行实际出入账流水核对付款指令：银行可能拆扣、合扣、次日退款，
+回执与实际扣款也可能不一致。新增 `contract_switch/reconciliation.py` 与
+`/reconciliation/*` 路由（另挂同义前缀 `/finance/reconciliation/*`、`/recon/*`），
+复用同一个 SQLite 库、同一把进程锁与现有付款指令/回执接口；**对账只读
+`payment_instruction` 与回执状态，绝不写回原付款或回执**。金额一律整数分。
+
+### 业务规则与落地
+
+| 需求 | 落地 |
+| --- | --- |
+| 开启对账日，登记银行期初/期末，再录当日流水 | `POST /reconciliation/days` 一次登记 `day`(YYYY-MM-DD)、`opening_cents`、`closing_cents`；流水随后逐笔录入 |
+| 同一时刻只处理一个对账日；封账后才能开更晚日期；新期初=上次实报期末 | `recon_day.status` 唯一开放日约束 + 开账校验：存在 OPEN 日即 409 `recon_day_already_open`；新日期必须晚于上次 SEALED 日（`recon_day_order_violation`）；`opening_cents` 必须等于上一封账日 `closing_cents`（`recon_opening_mismatch`，details 给期望值） |
+| 流水全账户唯一银行流水号；类型 扣款/退款/其他收支 | `recon_flow.bank_serial UNIQUE`；`DEBIT`/`REFUND` 金额正整数（流出/流入）；`OTHER` 的 `amount_cents` 为**带符号非零整数**（正=收入，负=支出，只参与余额核对） |
+| 退款引用原扣款，不超过原扣款尚未退还金额 | `REFUND` 必填 `ref_serial`，目标必须是已存在 `DEBIT`（否则 404/409）；累计退款 + 本次 ≤ 原扣款额，否则 409 `refund_exceeds_original`（含已退/可退余额） |
+| 余额勾稽才能封账；未配平业务差额留在当日结果 | 封账校验 `opening + Σ signed(flow) == closing`，不平 409 `balance_not_reconciled` 并回传余额明细，日保持 OPEN（可补录 OTHER 调整流水后重试）；算术配平后即使有未认扣款/未核实指令/回执差异也允许封账，差额全部进报告 |
+| 多笔扣款指定金额分认给不同付款流水；分次扣、合扣分摊 | 认领组 `items:[{bank_serial, instruction_serial, amount_cents}]` 可任意组合；一笔指令可被多笔扣款覆盖、一笔扣款可拆给多条指令；行序 `line_seq` 保留提交顺序 |
+| 只用已存在付款指令；原银行应付额与扣款尚可认领额双上限 | 每条分摊校验：`amount ≤ 指令未核实额 = instruction.amount − 有效分摊` 且 `amount ≤ 扣款未认领池 = debit.amount − 累计退款 − 有效分摊`；同组内累计占用也参与校验；未知流水/指令、对退款/其他收支认领一律进 `claim_rejected` details |
+| 一次认领多条全组一起生效或拒绝 | 先在锁内对整组做全部预校验（含组内累计），任一不合格 409 且零写入；合格后单事务插入 claim + 全部 allocation |
+| 退款先冲未认领池，不足按认领生效反序冲有效分摊；同次按提交顺序 | 退款入账同事务执行冲回：先吸收扣款未认领池；剩余按 `claim.id DESC, line_seq DESC`（晚生效先冲、同组提交靠后先冲）逐行冲减 `reversed_cents`，落 `recon_reversal(kind=REFUND_CLAWBACK)`；冲掉额回到指令未核实额 |
+| 撤回一次认领纠正错配，只撤回尚有效分摊，金额重新可认领 | `POST .../withdrawals {withdraw_id, claim_id}`：把该认领各 allocation 当前有效额（`amount − reversed`）全部反转，已被退款冲完的行跳过；落 `WITHDRAW` 冲回记录；扣款池与指令未核实额同步恢复 |
+| 未认完扣款/未核实指令留到后续工作日，可处理已封账日期的扣款认领、退款、纠正 | 认领/撤回/退款流水都挂在**当前开放日**；可引用任意历史日的扣款与指令；已封账日不可再写（409 `recon_day_sealed`），新事件进后续日报告 |
+| 流水号、认领/撤回自定编号原样重送只返回原结果，改内容冲突 | `bank_serial`/`claim_id`/`withdraw_id` 各存内容指纹：同指纹幂等返回（200 `created:false`，冲回明细原样重建），异指纹 409 `bank_serial_conflict`/`claim_input_conflict`/`withdrawal_input_conflict`；认领 items 顺序计入指纹 |
+| 按日查询核对余额、当日认领与冲回、所有已录扣款未认领、所有已发指令未核实、三类回执差异 | `GET /reconciliation/days/{day}` 一次返回全部；另附 `GET /reconciliation/overview` 当前全局 |
+| 列明 回执成功但实扣不足 / 仍在途却已有实扣 / 拒付却仍有实扣 的指令及金额 | 报告 `anomalies`：`receipt_success_under_deducted`（SUCCESS 且有效认领 < 指令额，差额=缺口）、`pending_with_actual_debit`（PENDING 且有效认领 > 0，金额=已认领）、`rejected_with_actual_debit`（REJECTED 且有效认领 > 0），均带 `matched_cents`/`difference_cents` |
+| 未封账按当前事实；封账以封账当时为准，晚到回执/退款/纠正后仍可查原结果 | 封账时把完整报告 JSON 存入 `recon_day.report_snapshot`；SEALED 日查询永远返回快照（带 `frozen:true`）；晚到事件只改变开放日/overview 与后续日快照 |
+| 封账、录入、认领、撤回与原回执可并发，结果对应一致先后顺序；重启续办查账 | 全部对账写与合作方/付款写共用同一把 `RLock` + 单 SQLite 事务；UNIQUE 约束兜底；所有状态落库，重启后快照与事件完整保留（见并发/重启测试） |
+
+### 对账 HTTP API（均为 JSON；写入口要求 FORMAL）
+
+```
+POST /reconciliation/days
+  { "day": "2026-12-01", "opening_cents": 2000000, "closing_cents": 1794500 }
+  -> 201 新建 / 200 同日期同内容重送（created:false）/ 409 各种日规则冲突
+
+GET  /reconciliation/days                      # 日列表：状态、期初/实报期末、净流、配平标志
+GET  /reconciliation/days/{day}                # 日报告（OPEN=当前事实；SEALED=封账快照）
+POST /reconciliation/days/{day}/seal           # 封账；不平 409 balance_not_reconciled；重复封账返回原快照
+
+POST /reconciliation/days/{day}/flows
+  扣款：{ "bank_serial": "BK-001", "type": "DEBIT", "amount_cents": 60000, "note": "..." }
+  退款：{ "bank_serial": "BK-R1",  "type": "REFUND", "amount_cents": 30000, "ref_serial": "BK-001" }
+  其他：{ "bank_serial": "BK-FEE", "type": "OTHER", "amount_cents": -500 }   # 负=支出
+  -> 201/200；退款响应额外带 clawbacks（本次冲回的分摊行）
+
+POST /reconciliation/days/{day}/claims
+  { "claim_id": "CLM-20261201-01", "items": [
+      {"bank_serial": "BK-001", "instruction_serial": "PAY-0000000001", "amount_cents": 60000},
+      {"bank_serial": "BK-002", "instruction_serial": "PAY-0000000001", "amount_cents": 40000},
+      {"bank_serial": "BK-003", "instruction_serial": "PAY-0000000002", "amount_cents": 50000} ] }
+  -> 201/200；返回每行 line_seq、allocation_id、reversed/effective 金额
+
+POST /reconciliation/days/{day}/withdrawals
+  { "withdraw_id": "WDR-001", "claim_id": "CLM-20261201-01" }
+  -> 201/200；reversed[] 为本次实际反转的分摊（已被退款冲掉的行不重复处理）
+
+GET  /reconciliation/claims/{claim_id}         # 取回一次认领及其全部分摊
+GET  /reconciliation/overview                  # 当前事实：open_day + debits + instructions + anomalies
+
+# 不带日路径的等价入口（day 可放请求体；缺省取唯一开放日）：
+POST /reconciliation/flows | /claims | /withdrawals
+```
+
+错误响应沿用统一形态 `{"error":{"code","message","details"}}`：
+
+- `bad_request` / `invalid_amount`（400）：字段、日期格式、金额符号；
+- `not_found`（404）：对账日、原扣款流水、付款指令、认领编号不存在；
+- 409：`finance_not_active`、`recon_day_already_open`、`recon_day_order_violation`、
+  `recon_opening_mismatch`、`recon_day_sealed`、`recon_no_open_day`、
+  `balance_not_reconciled`、`bank_serial_conflict`、`refund_exceeds_original`、
+  `ref_target_not_debit`、`claim_rejected`（整组 details 逐行给原因）、
+  `claim_input_conflict`、`withdrawal_input_conflict`、`recon_day_input_conflict`。
+
+### 日报告 `GET /reconciliation/days/{day}` 结构（节选）
+
+```json
+{
+  "day": "2026-12-01", "status": "SEALED", "frozen": true,
+  "balances": {
+    "opening_cents": 2000000, "closing_reported_cents": 1794500,
+    "flow_net_cents": -205500, "computed_closing_cents": 1794500,
+    "balanced": true, "difference_cents": 0 },
+  "flows":   [ { "bank_serial", "type", "direction", "amount_cents",
+                 "signed_cents", "ref_serial" } ],
+  "claims": [ { "claim_id", "day", "items": [ { "line_seq",
+                 "bank_serial", "instruction_serial", "amount_cents",
+                 "reversed_cents", "effective_cents", "status" } ],
+                 "total_cents", "effective_cents" } ],
+  "reversals": [ { "kind": "REFUND_CLAWBACK|WITHDRAW", "amount_cents",
+                   "claim_id", "withdraw_id", "refund_serial",
+                   "bank_serial", "instruction_serial", "line_seq" } ],
+  "debits":      [ { "bank_serial", "day", "amount_cents", "refunded_cents",
+                     "claimed_effective_cents", "unclaimed_cents" } ],
+  "instructions": [ { "serial", "status", "amount_cents", "payee",
+                     "matched_cents", "unverified_cents" } ],
+  "anomalies":   [ { "code": "receipt_success_under_deducted|pending_with_actual_debit|rejected_with_actual_debit",
+                     "instruction_serial", "instruction_status",
+                     "instruction_amount_cents", "matched_cents",
+                     "difference_cents" } ]
+}
+```
+
+守恒恒等式（任意时刻成立）：
+
+```
+扣款原额 = 累计退款额 + Σ有效分摊额 + 未认领额
+指令原额 = Σ有效分摊额 + 未核实额
+日勾稽   = 期初 + Σ signed(当日流水) = 银行实报期末
+```
+
+### 对账数据模型（新增表，见 `contract_switch/db.py`）
+
+```
+recon_day(day UNIQUE, seq, opening_cents, closing_cents,
+          status[OPEN/SEALED], fingerprint, report_snapshot, sealed_at)
+recon_flow(bank_serial UNIQUE, day_id, type[DEBIT/REFUND/OTHER],
+           amount_cents, ref_serial, ref_flow_id, note, fingerprint)
+recon_claim(claim_no UNIQUE, day_id, fingerprint)
+recon_allocation(claim_id, line_seq, flow_id, bank_serial,
+                 instruction_id, instruction_serial, amount_cents,
+                 reversed_cents, status[EFFECTIVE/REVERSED],
+                 UNIQUE(claim_id, line_seq))
+recon_withdrawal(withdraw_no UNIQUE, day_id, claim_id, fingerprint)
+recon_reversal(day_id, kind[REFUND_CLAWBACK/WITHDRAW], refund_flow_id,
+               withdrawal_id, claim_id, allocation_id, amount_cents)
+```
+
+### 复跑测试与演示
+
+```bash
+# 全部 70 个测试（原 42 + 对账业务 22 + 对账并发/重启/旧库升级 6），临时库、-I 隔离
+bash run_tests.sh
+python3 -I -m unittest discover -s tests -p "test_reconciliation_business.py" -v
+python3 -I -m unittest discover -s tests -p "test_reconciliation_concurrency.py" -v
+# 对账全流程演示（临时库起真实 HTTP，含拆扣/合扣/次日退款/撤回改配/快照对比）
+python3 -I demo_reconciliation.py
+```
+
+
 ## HTTP API（均为 JSON）
 
 ### 管理
@@ -140,16 +283,20 @@ payment_instruction(serial UNIQUE, batch_id, payable_id, amount,
 
 ```
 contract_switch/
-  db.py          # SQLite 连接、建表与旧库增量迁移
-  errors.py      # 业务错误类型（两个服务共用）
-  service.py     # 领域服务：阶段机、违规快照、终态校验、事务落库
-  finance.py     # 财务付款：登记、批次抵扣、银行指令与回传、余额/批次查询
-  http_app.py    # 标准库 HTTP 路由
+  db.py             # SQLite 连接、建表与旧库增量迁移（含对账 6 张表）
+  errors.py         # 业务错误类型（两个服务共用）
+  service.py        # 领域服务：阶段机、违规快照、终态校验、事务落库
+  finance.py        # 财务付款：登记、批次抵扣、银行指令与回传、余额/批次查询
+  reconciliation.py # 银行对账：对账日/流水/认领组/退款反序冲回/撤回/封账快照/差异
+  http_app.py       # 标准库 HTTP 路由（含 /reconciliation 及同义前缀）
 tests/
   support.py                   # 临时库 + 真实 HTTP 服务夹具
   test_business.py             # 合作方契约端到端业务用例
   test_concurrency.py          # 启用与清理并发争抢、并发写审计
   test_finance_business.py     # 财务流程 20 个端到端业务用例
   test_finance_concurrency.py  # 并发开批/回传、重启持久化、金额守恒
-demo_finance.py                # 财务全流程可执行演示（本地 JSON 银行交互）
+  test_reconciliation_business.py     # 对账 22 个端到端业务用例（规则全链路+封账后幂等重放）
+  test_reconciliation_concurrency.py  # 对账并发额度/幂等/混合守恒/重启快照/旧库升级
+demo_finance.py                # 财务付款全流程可执行演示（本地 JSON 银行交互）
+demo_reconciliation.py         # 银行对账全流程可执行演示（拆扣/合扣/退款/撤回/快照）
 ```

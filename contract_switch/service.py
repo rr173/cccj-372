@@ -85,6 +85,10 @@ class ContractService:
         # 不可能交叉出现在两个事实版本里。
         from .finance import FinanceService
         self.finance = FinanceService(self.conn, self._lock, bank_dir)
+        # 单账户银行对账同样复用连接与锁：对账写入与付款开批/回执回传
+        # 共享同一个一致的先后顺序；对账只读付款指令与回执状态，不写回。
+        from .reconciliation import ReconService
+        self.recon = ReconService(self.conn, self._lock)
 
     # ------------------------------------------------------------ 基础工具
 

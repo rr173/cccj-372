@@ -36,6 +36,19 @@
   GET  /finance/batches/{batch_no}                  取回批次（幂等）
   GET  /finance/batches/{batch_no}/bank-request      取回发给银行的 JSON 请求
   POST /finance/bank/callbacks     银行回传流水结果（单条或批量）
+
+银行对账（单账户，JSON；主前缀 /reconciliation，
+  另挂 /finance/reconciliation 与 /recon 同义前缀）
+  POST /reconciliation/days                 开启对账日 {day,opening_cents,closing_cents}
+  GET  /reconciliation/days                 对账日列表（余额配平状态）
+  GET  /reconciliation/days/{day}           日报告（开放日当前事实/封账日冻结快照）
+  POST /reconciliation/days/{day}/seal      封账（余额勾稽通过才允许）
+  POST /reconciliation/days/{day}/flows     录入银行流水（流水号全局唯一、幂等）
+  POST /reconciliation/days/{day}/claims    提交认领组（claim_id + items 整组生效）
+  POST /reconciliation/days/{day}/withdrawals  撤回一次认领（withdraw_id 幂等）
+  POST /reconciliation/flows|claims|withdrawals  同上，day 可放请求体；缺省取唯一开放日
+  GET  /reconciliation/claims/{claim_no}    取回一次认领及其分摊
+  GET  /reconciliation/overview             当前全局：开放日、扣款未认领、指令未核实、差异
 """
 from __future__ import annotations
 
@@ -204,10 +217,91 @@ class _Handler(BaseHTTPRequestHandler):
         if method == "POST" and path == "/finance/bank/callbacks":
             return self._run(lambda: fin.bank_callback(data))
 
+        # --- 单账户银行对账（/reconciliation 及其同义前缀）---
+        if self._route_reconciliation(method, path, data):
+            return
+
         self._send_json(
             {"error": {"code": "not_found",
                        "message": f"没有匹配的路由: {method} {path}",
                        "details": []}}, 404)
+
+    # ---------------------------------------------------------- 银行对账路由
+
+    RECON_PREFIXES = ("/reconciliation", "/finance/reconciliation", "/recon")
+
+    def _route_reconciliation(self, method: str, path: str,
+                              data: dict[str, Any]) -> bool:
+        """匹配对账路由。命中前缀即由本方法负责响应并返回 True；
+        前缀不命中返回 False，交回主路由。"""
+        rc = self.service.recon
+        rest: str | None = None
+        for prefix in self.RECON_PREFIXES:
+            if path == prefix:
+                rest = "/"
+                break
+            if path.startswith(prefix + "/"):
+                rest = path[len(prefix):]
+                break
+        if rest is None:
+            return False
+
+        def match(pattern: str) -> re.Match[str] | None:
+            return re.fullmatch(pattern, rest or "")
+
+        def run(fn: Callable[[], Any],
+                status_fn: Callable[[Any], int] | None = None) -> bool:
+            # _run 已完成响应发送（含 ContractError -> 错误 JSON）；
+            # 这里只向主路由报告"已处理"，避免再落到底层 404 写第二个响应。
+            self._run(fn, status_fn=status_fn)
+            return True
+
+        created_status = lambda r: 201 if r.get("created") else 200
+
+        # 对账日
+        if method == "POST" and rest == "/days":
+            return run(lambda: rc.open_day(data), created_status)
+        if method == "GET" and rest == "/days":
+            return run(rc.list_days)
+        m = match(r"/days/([^/]+)/seal")
+        if method == "POST" and m:
+            return run(lambda: rc.seal_day(m.group(1)))
+        m = match(r"/days/([^/]+)/flows")
+        if method == "POST" and m:
+            return run(lambda: rc.add_flow(m.group(1), data), created_status)
+        m = match(r"/days/([^/]+)/claims")
+        if method == "POST" and m:
+            return run(lambda: rc.submit_claim(m.group(1), data),
+                       created_status)
+        m = match(r"/days/([^/]+)/withdrawals")
+        if method == "POST" and m:
+            return run(lambda: rc.withdraw_claim(m.group(1), data),
+                       created_status)
+        m = match(r"/days/([^/]+)")
+        if method == "GET" and m:
+            return run(lambda: rc.get_day(m.group(1)))
+
+        # 不带日路径的写入口：day 可在请求体中，缺省取唯一开放日
+        if method == "POST" and rest == "/flows":
+            return run(lambda: rc.add_flow(data.get("day"), data),
+                       created_status)
+        if method == "POST" and rest == "/claims":
+            return run(lambda: rc.submit_claim(data.get("day"), data),
+                       created_status)
+        if method == "POST" and rest == "/withdrawals":
+            return run(lambda: rc.withdraw_claim(data.get("day"), data),
+                       created_status)
+        m = match(r"/claims/([^/]+)")
+        if method == "GET" and m:
+            return run(lambda: rc.get_claim(m.group(1)))
+        if method == "GET" and rest == "/overview":
+            return run(rc.overview)
+
+        self._send_json(
+            {"error": {"code": "not_found",
+                       "message": f"没有匹配的对账路由: {method} {path}",
+                       "details": []}}, 404)
+        return True
 
     def do_GET(self) -> None:
         self._route("GET")

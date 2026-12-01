@@ -120,6 +120,113 @@ CREATE INDEX IF NOT EXISTS idx_instr_batch
     ON payment_instruction(batch_id);
 CREATE INDEX IF NOT EXISTS idx_instr_status
     ON payment_instruction(status);
+
+-- ============================================================
+-- 单账户银行对账流程（封账日、银行流水、认领分摊、冲回/撤回）
+-- 旧库启动时随 CREATE TABLE IF NOT EXISTS 增量建表。
+-- ============================================================
+
+-- 对账日：同一时刻至多一个 OPEN；SEALED 后才能开更晚日期，
+-- 新一期初必须等于上一封账日的银行实报期末 closing_cents。
+CREATE TABLE IF NOT EXISTS recon_day(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    day TEXT NOT NULL UNIQUE,                 -- 对账日期 YYYY-MM-DD
+    seq INTEGER NOT NULL,                     -- 开账顺序（单调）
+    opening_cents INTEGER NOT NULL,           -- 银行给出的期初余额（整数分）
+    closing_cents INTEGER NOT NULL,           -- 银行给出的实报期末余额
+    status TEXT NOT NULL CHECK (status IN ('OPEN','SEALED')),
+    fingerprint TEXT NOT NULL,                -- 开账原样重送校验
+    report_snapshot TEXT,                      -- 封账当时完整结果 JSON（冻结）
+    created_at TEXT NOT NULL,
+    sealed_at TEXT
+);
+
+-- 银行流水：bank_serial 全账户唯一。
+--   DEBIT   付款扣款，amount_cents > 0（流出）
+--   REFUND  原扣款退款，amount_cents > 0（流入），ref_flow_id 指向原 DEBIT
+--   OTHER   其他收支，amount_cents 为带符号整数（正=收入，负=支出，非 0）
+CREATE TABLE IF NOT EXISTS recon_flow(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    day_id INTEGER NOT NULL,
+    bank_serial TEXT NOT NULL UNIQUE,
+    type TEXT NOT NULL CHECK (type IN ('DEBIT','REFUND','OTHER')),
+    amount_cents INTEGER NOT NULL,
+    ref_serial TEXT,
+    ref_flow_id INTEGER,
+    note TEXT,
+    fingerprint TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recon_flow_day ON recon_flow(day_id);
+CREATE INDEX IF NOT EXISTS idx_recon_flow_ref ON recon_flow(ref_flow_id);
+CREATE INDEX IF NOT EXISTS idx_recon_flow_type ON recon_flow(type);
+
+-- 财务认领请求：claim_no 为财务自定编号，原样重送返回原结果，改内容冲突。
+-- 一次提交的多条分摊整组生效或整组拒绝；行序 line_seq 即提交顺序，
+-- 退款反序冲回时同次认领按 line_seq 倒序确定先后。
+CREATE TABLE IF NOT EXISTS recon_claim(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    claim_no TEXT NOT NULL UNIQUE,
+    day_id INTEGER NOT NULL,                  -- 认领入账的对账日（当时开放日）
+    fingerprint TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recon_claim_day ON recon_claim(day_id);
+
+-- 认领分摊行：一笔银行扣款的指定金额 -> 一条已存在付款指令。
+-- amount_cents 为原始认领额；reversed_cents 为累计被退款冲回/撤回额；
+-- 有效额 = amount_cents - reversed_cents。
+CREATE TABLE IF NOT EXISTS recon_allocation(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    claim_id INTEGER NOT NULL,
+    day_id INTEGER NOT NULL,
+    line_seq INTEGER NOT NULL,
+    flow_id INTEGER NOT NULL,
+    bank_serial TEXT NOT NULL,
+    instruction_id INTEGER NOT NULL,
+    instruction_serial TEXT NOT NULL,
+    amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+    reversed_cents INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'EFFECTIVE'
+        CHECK (status IN ('EFFECTIVE','REVERSED')),
+    created_at TEXT NOT NULL,
+    UNIQUE(claim_id, line_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_recon_alloc_flow ON recon_allocation(flow_id);
+CREATE INDEX IF NOT EXISTS idx_recon_alloc_instr
+    ON recon_allocation(instruction_id);
+CREATE INDEX IF NOT EXISTS idx_recon_alloc_claim ON recon_allocation(claim_id);
+
+-- 撤回请求：withdraw_no 为财务自定编号；只撤回该次认领尚有效的分摊。
+CREATE TABLE IF NOT EXISTS recon_withdrawal(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    withdraw_no TEXT NOT NULL UNIQUE,
+    day_id INTEGER NOT NULL,
+    claim_id INTEGER NOT NULL,
+    fingerprint TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recon_withdraw_claim
+    ON recon_withdrawal(claim_id);
+
+-- 冲回/纠正事件流水（该日认领与冲回记录的审计来源）：
+--   REFUND_CLAWBACK 银行退款按规则冲掉的分摊（refund_flow_id 指向退款流水）
+--   WITHDRAW        财务撤回认领冲掉的分摊（withdrawal_id 指向撤回请求）
+CREATE TABLE IF NOT EXISTS recon_reversal(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    day_id INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('REFUND_CLAWBACK','WITHDRAW')),
+    refund_flow_id INTEGER,
+    withdrawal_id INTEGER,
+    claim_id INTEGER NOT NULL,
+    allocation_id INTEGER NOT NULL,
+    amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recon_rev_day ON recon_reversal(day_id);
+CREATE INDEX IF NOT EXISTS idx_recon_rev_alloc ON recon_reversal(allocation_id);
+CREATE INDEX IF NOT EXISTS idx_recon_rev_refund
+    ON recon_reversal(refund_flow_id);
 """
 
 
