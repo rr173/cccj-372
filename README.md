@@ -1,11 +1,14 @@
 # 合作方编号契约切换 · 试行后端
 
-一个零外部依赖（仅 Python 3.11 标准库 + SQLite）的小型后端，支撑两件事：
+一个零外部依赖（仅 Python 3.11 标准库 + SQLite）的小型后端，支撑三件事：
 
 1. 运营把合作方编号契约从"按门店维护、明细可孤儿"切换到
    "编号跨门店唯一、明细必须引用本门店合作方"；
 2. **合作方编号正式启用（FORMAL）后，财务从现有门店明细生成付款批次**：
-   应付/预付款登记、预付款抵扣、银行付款指令与回传。
+   应付/预付款登记、预付款抵扣、银行付款指令与回传；
+3. **银行对账完成后的会计入账**：按已封账对账日划分会计期间，发布复式
+   凭证与各科目期初、本期借贷发生额、期末余额，并支持其他收支的分类
+   与修订调账。
 
 ## 业务规则与落地方式
 
@@ -29,7 +32,7 @@
 python3 -m contract_switch --db ./data/demo.db --port 8080 \
     --bank-dir ./data/bank
 
-# 可复跑的业务测试（70 个，含并发争抢、重启持久化、旧库升级场景；-I 隔离环境，自动建临时库）
+# 可复跑的业务测试（88 个，含并发争抢、重启持久化、旧库升级场景；-I 隔离环境，自动建临时库）
 python3 -I -m unittest discover -s tests -v
 # 或
 bash run_tests.sh
@@ -39,6 +42,9 @@ python3 -I demo_finance.py
 
 # 银行对账全流程演示（拆扣/合扣/退款反序冲回/撤回改配/封账快照对比）
 python3 -I demo_reconciliation.py
+
+# 会计入账演示（首期发布/分类/修订调账/退款冲回/跨期承接/幂等重发）
+python3 -I demo_accounting.py
 ```
 
 ## 财务付款流程（FORMAL 阶段开放）
@@ -225,13 +231,132 @@ recon_reversal(day_id, kind[REFUND_CLAWBACK/WITHDRAW], refund_flow_id,
 ### 复跑测试与演示
 
 ```bash
-# 全部 70 个测试（原 42 + 对账业务 22 + 对账并发/重启/旧库升级 6），临时库、-I 隔离
+# 全部 88 个测试（原 42 + 对账 28 + 会计入账业务 12 + 会计并发/重启/旧库升级 6），临时库、-I 隔离
 bash run_tests.sh
 python3 -I -m unittest discover -s tests -p "test_reconciliation_business.py" -v
 python3 -I -m unittest discover -s tests -p "test_reconciliation_concurrency.py" -v
 # 对账全流程演示（临时库起真实 HTTP，含拆扣/合扣/次日退款/撤回改配/快照对比）
 python3 -I demo_reconciliation.py
 ```
+
+
+## 银行资金会计入账（在对账流程之上新增）
+
+对账封账后，财务还要知道每笔钱在总账上记到哪里。新增
+`contract_switch/accounting.py` 与 `/accounting/*` 路由（另挂同义前缀
+`/finance/accounting/*`），复用同一个 SQLite 库、同一把进程锁；**入账只读
+对账与付款数据，绝不写回**。金额一律整数分；余额**借方为正、贷方为负**。
+
+科目表（固定）：银行存款、待认领付款、门店付款（按 门店+合作方 ID 记明细账）、
+待分类收支、利息收入、其他收入、银行手续费、其他费用、期初结转。
+
+### 业务规则与落地
+
+| 需求 | 落地 |
+| --- | --- |
+| 会计指定一个已封账对账日作为本期截止日 | `POST /accounting/periods {cutoff_day}`；截止日不存在 404、未封账 409 `period_cutoff_unsealed` |
+| 首期从最早对账日、后续期从上一期截止日之后连续纳入截至该日的全部对账日 | `gl_period` 记录纳入的对账日 seq 区间 `[from_day_seq, to_day_seq]`；区间内必须全部已封账（409 `period_day_unsealed`） |
+| 首期以首日银行期初作为银行存款期初，另一方记入期初结转，其余科目零开始 | 首期 `银行存款.期初 = 首日 opening_cents`、`期初结转.期初 = -opening_cents`；后续各期逐科目（含门店付款明细账）承接上一期期末 |
+| 每张凭证整数分、借贷相等、能查到触发它的原始业务记录 | `gl_voucher` 记 `source_type/source_ref`（flow/claim/reversal/classification + 流水号/认领号/冲回号/分类请求号），`GET /accounting/vouchers/{no}` 返回分录与来源，可继续用对账接口追查；落库前逐张校验借贷相等 |
+| 银行扣款借待认领付款、贷银行存款；退款反向 | DEBIT→`BANK_DEBIT`、REFUND→`BANK_REFUND` 凭证 |
+| 认领把金额从待认领付款转入门店付款，按原付款登记时的门店+合作方 ID 记明细账 | CLAIM 凭证分录取 `payable` 首次登记快照（`payee_store/payee_partner_id`）；之后改号、改引用、回执到达都不改变归属 |
+| 退款/撤回引发的分摊冲回按原分摊归属转回待认领付款 | 每条 `recon_reversal` 一张 `REVERSAL_CLAWBACK`/`REVERSAL_WITHDRAW` 凭证：借待认领付款、贷门店付款（原分摊归属） |
+| 退款本身把实际退回金额从待认领付款转回银行存款 | REFUND 凭证：借银行存款、贷待认领付款 |
+| 原付款回执不触发资金凭证 | 回执只改指令状态，不生成任何凭证 |
+| 其他收支以待分类收支作为银行存款的对方科目 | OTHER 流水→`BANK_OTHER` 凭证（流入 借银行存款/贷待分类收支；流出反之） |
+| 已封账的其他收支可整笔分类，拆多科目且合计=原流水绝对值 | `POST /accounting/classifications`；流水日未封账 409 `class_flow_day_unsealed`、非 OTHER 409、合计不符 409 `class_split_mismatch`；流入只能分利息收入/其他收入、流出只能分银行手续费/其他费用 |
+| 分类带自定请求号；修订须给同一流水上一次接受的请求号；过期修订或同号异内容拒绝，原样重送返回首次回执 | `request_no` 全局 UNIQUE + 内容指纹：同指纹幂等返回（200 `created:false`），异指纹 409 `classification_input_conflict`；`prev_request_no` 不等于该流水最近接受的请求号即 409 `class_stale_revision`（details 给期望值） |
+| 发布时纳入本期及以前流水上所有未入账分类，按受理顺序计入 | 发布事务内取 `period_id IS NULL AND 流水日 seq ≤ 截止 seq` 的分类按自增 id（受理序）逐张入账；晚于截止的流水及其分类留待后期 |
+| 首次分类从待分类收支转入指定科目；修订按各科目净变化记调账凭证，零变化只留记录 | 首次→`CLASSIFY` 凭证；修订→按科目 新-旧 差额生成 `CLASSIFY_ADJUST`（费用类增加记借/减少记贷，收入类反之，合计恒平衡）；差额全零则只回填分类的入账期间、不产生凭证 |
+| 分类和修订都不再记银行存款；已入账分类及凭证仍可查 | 分类/调账凭证分录不含银行存款；`GET /accounting/classifications/{request_no}` 返回入账期间与凭证号 |
+| 已发布期间按截止日重复取回相同内容；重复发布不重复入账 | `gl_period.cutoff_day UNIQUE`：同截止日再发布返回原期（200 `created:false`）；`GET /accounting/periods/{cutoff_day}` 永远返回同一组凭证与科目余额 |
+| 失败的发布不占用期间或分类 | 全部校验先于落库；期间+凭证+科目余额+分类回填在**单个事务**内提交，失败整体回滚 |
+| 截止日只能顺序向后 | 新截止日 seq ≤ 上期截止 seq 即 409 `period_cutoff_not_forward` |
+| 发布与分类提交、银行封账并发时结果对应一致先后顺序 | 全部写操作与合作方/付款/对账共用同一把 `RLock` + 单 SQLite 事务：分类要么完整进入该期、要么完整留待下期；封账前发布必 409、封账后必成功 |
+| 已有 SQLite 对账库直接走通首期 | 会计 6 张表全部 `CREATE TABLE IF NOT EXISTS` 增量建表；旧库的对账日/流水/认领原样参与首期发布（见升级测试） |
+
+### 会计 HTTP API（均为 JSON；写入口要求 FORMAL）
+
+```
+POST /accounting/periods
+  { "cutoff_day": "2026-12-02" }
+  -> 201 发布（返回本期全部凭证 + 各科目期初/本期借贷/期末）
+     200 同截止日重发（created:false, already_published:true）/ 409 各种期间规则
+
+GET  /accounting/periods                      # 期间列表（纳入对账日、凭证数）
+GET  /accounting/periods/{cutoff_day}         # 取回已发布期间（内容恒定）
+
+POST /accounting/classifications
+  首次：{ "request_no": "CLS-1", "bank_serial": "BK-FEE",
+          "splits": [{"account": "银行手续费", "amount_cents": 500}] }
+  修订：同上 + "prev_request_no": "CLS-1"
+  -> 201 受理 / 200 原样重送 / 409 过期修订、同号异内容、合计不符等
+
+GET  /accounting/classifications[?bank_serial=BK-FEE]   # 分类列表（可按流水过滤）
+GET  /accounting/classifications/{request_no}           # 单次分类及入账凭证
+GET  /accounting/vouchers/{voucher_no}                  # 凭证分录 + 原始业务记录来源
+GET  /accounting/accounts                               # 科目表与最近一期期末（含门店付款明细账）
+```
+
+新增错误码：`period_cutoff_unsealed`、`period_cutoff_not_forward`、
+`period_day_unsealed`、`class_target_not_other`、`class_flow_day_unsealed`、
+`class_split_mismatch`、`class_stale_revision`、`classification_input_conflict`。
+
+### 期间响应结构（节选）
+
+```json
+{ "seq": 1, "cutoff_day": "2026-12-02", "days": ["2026-12-01", "2026-12-02"],
+  "vouchers": [ { "voucher_no": "JV-0000000001", "seq": 1, "kind": "BANK_DEBIT",
+      "day": "2026-12-01",
+      "source": {"type": "flow", "bank_serial": "BK-A", "flow_type": "DEBIT"},
+      "lines": [ {"account": "待认领付款", "debit_cents": 60000, "credit_cents": 0},
+                 {"account": "银行存款",   "debit_cents": 0, "credit_cents": 60000} ],
+      "total_debit_cents": 60000, "total_credit_cents": 60000 } ],
+  "accounts": [ { "account": "门店付款", "opening_cents": 0, "debit_cents": 140000,
+      "credit_cents": 140000, "closing_cents": 0,
+      "details": [ {"store": "S1", "partner_id": 1, "opening_cents": 0,
+                    "debit_cents": 140000, "credit_cents": 140000,
+                    "closing_cents": 0} ] } ],
+  "totals": {"opening_cents": 0, "debit_cents": 0, "credit_cents": 0,
+             "closing_cents": 0},
+  "classifications_posted": ["CLS-1"] }
+```
+
+恒等式（任意已发布期间成立）：
+
+```
+每科目 期末 = 期初 + 本期借方 − 本期贷方        （借方正、贷方负）
+全科目 Σ期初 = Σ期末 = 0，Σ借方发生 = Σ贷方发生
+银行存款期末 = 截止日银行实报期末
+待认领付款期末 = 全部已入账扣款的未认领池合计
+```
+
+### 会计数据模型（新增表，见 `contract_switch/db.py`）
+
+```
+gl_period(cutoff_day UNIQUE, seq, from_day_seq, to_day_seq,
+          prev_period_id, bank_opening_cents)
+gl_voucher(voucher_no UNIQUE[JV-0000000001], period_id, seq, kind, day,
+           source_type, source_ref)              -- 原始业务记录指针
+gl_voucher_line(voucher_id, line_seq, account, store, partner_id,
+                debit_cents, credit_cents)       -- 门店付款带明细账维度
+gl_period_account(period_id, account, opening/debit/credit/closing_cents)
+gl_period_account_detail(period_id, account, store, partner_id,
+                         opening/debit/credit/closing_cents)
+gl_classification(request_no UNIQUE, flow_id, bank_serial, prev_request_no,
+                  splits JSON, total_cents, fingerprint,
+                  period_id, voucher_id)         -- 发布时回填入账位置
+```
+
+### 复跑测试与演示
+
+```bash
+python3 -I -m unittest discover -s tests -p "test_accounting_business.py" -v
+python3 -I -m unittest discover -s tests -p "test_accounting_concurrency.py" -v
+# 入账+更正全流程演示（首期发布/分类/修订调账/退款冲回/跨期承接/幂等重发）
+python3 -I demo_accounting.py
+```
+
 
 
 ## HTTP API（均为 JSON）
@@ -283,12 +408,13 @@ python3 -I demo_reconciliation.py
 
 ```
 contract_switch/
-  db.py             # SQLite 连接、建表与旧库增量迁移（含对账 6 张表）
-  errors.py         # 业务错误类型（两个服务共用）
+  db.py             # SQLite 连接、建表与旧库增量迁移（含对账 6 张表、会计 6 张表）
+  errors.py         # 业务错误类型（三个服务共用）
   service.py        # 领域服务：阶段机、违规快照、终态校验、事务落库
   finance.py        # 财务付款：登记、批次抵扣、银行指令与回传、余额/批次查询
   reconciliation.py # 银行对账：对账日/流水/认领组/退款反序冲回/撤回/封账快照/差异
-  http_app.py       # 标准库 HTTP 路由（含 /reconciliation 及同义前缀）
+  accounting.py     # 会计入账：期间发布/复式凭证/科目余额/其他收支分类与调账
+  http_app.py       # 标准库 HTTP 路由（含 /reconciliation、/accounting 及同义前缀）
 tests/
   support.py                   # 临时库 + 真实 HTTP 服务夹具
   test_business.py             # 合作方契约端到端业务用例
@@ -297,6 +423,9 @@ tests/
   test_finance_concurrency.py  # 并发开批/回传、重启持久化、金额守恒
   test_reconciliation_business.py     # 对账 22 个端到端业务用例（规则全链路+封账后幂等重放）
   test_reconciliation_concurrency.py  # 对账并发额度/幂等/混合守恒/重启快照/旧库升级
+  test_accounting_business.py         # 会计入账 12 个端到端业务用例（期间/凭证/分类/调账/明细账）
+  test_accounting_concurrency.py      # 发布/分类/封账并发一致性、重启持久化、旧对账库走通首期
 demo_finance.py                # 财务付款全流程可执行演示（本地 JSON 银行交互）
 demo_reconciliation.py         # 银行对账全流程可执行演示（拆扣/合扣/退款/撤回/快照）
+demo_accounting.py             # 会计入账可执行演示（首期发布/分类/修订调账/跨期承接）
 ```

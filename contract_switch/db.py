@@ -227,6 +227,100 @@ CREATE INDEX IF NOT EXISTS idx_recon_rev_day ON recon_reversal(day_id);
 CREATE INDEX IF NOT EXISTS idx_recon_rev_alloc ON recon_reversal(allocation_id);
 CREATE INDEX IF NOT EXISTS idx_recon_rev_refund
     ON recon_reversal(refund_flow_id);
+
+-- ============================================================
+-- 银行资金会计入账（总账）：期间、复式凭证、科目余额、其他收支分类
+-- 旧库启动时随 CREATE TABLE IF NOT EXISTS 增量建表。
+-- ============================================================
+
+-- 会计期间：每期以一个已封账对账日为截止日；首期从最早对账日纳起，
+-- 后续期从上一期截止日之后连续纳入。cutoff_day 唯一保证同一截止日
+-- 重复发布只取回同一期，不重复入账。
+CREATE TABLE IF NOT EXISTS gl_period(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    seq INTEGER NOT NULL,                  -- 期间序号 1..N
+    cutoff_day TEXT NOT NULL UNIQUE,       -- 本期截止对账日 YYYY-MM-DD
+    cutoff_day_id INTEGER NOT NULL,
+    prev_period_id INTEGER,                -- 上一期间（首期 NULL）
+    from_day_seq INTEGER NOT NULL,         -- 纳入对账日 seq 区间 [from, to]
+    to_day_seq INTEGER NOT NULL,
+    bank_opening_cents INTEGER NOT NULL,   -- 首期首日银行期初（后续期=上期期末）
+    created_at TEXT NOT NULL
+);
+
+-- 复式凭证：每张借贷相等、整数分；source_* 指向触发它的原始业务记录。
+CREATE TABLE IF NOT EXISTS gl_voucher(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    voucher_no TEXT NOT NULL UNIQUE,       -- JV-0000000001 全局唯一
+    period_id INTEGER NOT NULL,
+    seq INTEGER NOT NULL,                  -- 期内凭证序号
+    kind TEXT NOT NULL,                    -- BANK_DEBIT/BANK_REFUND/BANK_OTHER/
+                                           -- CLAIM/REVERSAL_CLAWBACK/
+                                           -- REVERSAL_WITHDRAW/CLASSIFY/
+                                           -- CLASSIFY_ADJUST
+    day TEXT,                              -- 业务归属对账日（分类凭证为流水日）
+    source_type TEXT NOT NULL,             -- flow/claim/reversal/classification
+    source_ref TEXT NOT NULL,              -- bank_serial/claim_no/reversal_id/request_no
+    created_at TEXT NOT NULL,
+    UNIQUE(period_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_gl_voucher_period ON gl_voucher(period_id);
+
+-- 凭证分录：门店付款科目带门店+合作方 ID 明细账维度（取自应付登记快照）。
+CREATE TABLE IF NOT EXISTS gl_voucher_line(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    voucher_id INTEGER NOT NULL,
+    line_seq INTEGER NOT NULL,
+    account TEXT NOT NULL,
+    store TEXT,
+    partner_id INTEGER,
+    debit_cents INTEGER NOT NULL CHECK (debit_cents >= 0),
+    credit_cents INTEGER NOT NULL CHECK (credit_cents >= 0),
+    UNIQUE(voucher_id, line_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_gl_line_voucher ON gl_voucher_line(voucher_id);
+
+-- 每期每科目：期初、本期借贷发生额、期末（借方为正、贷方为负）。
+CREATE TABLE IF NOT EXISTS gl_period_account(
+    period_id INTEGER NOT NULL,
+    account TEXT NOT NULL,
+    opening_cents INTEGER NOT NULL,
+    debit_cents INTEGER NOT NULL,
+    credit_cents INTEGER NOT NULL,
+    closing_cents INTEGER NOT NULL,
+    PRIMARY KEY(period_id, account)
+);
+
+-- 门店付款明细账的每期余额（按 门店+合作方 ID 承接上一期期末）。
+CREATE TABLE IF NOT EXISTS gl_period_account_detail(
+    period_id INTEGER NOT NULL,
+    account TEXT NOT NULL,
+    store TEXT NOT NULL,
+    partner_id INTEGER NOT NULL,
+    opening_cents INTEGER NOT NULL,
+    debit_cents INTEGER NOT NULL,
+    credit_cents INTEGER NOT NULL,
+    closing_cents INTEGER NOT NULL,
+    PRIMARY KEY(period_id, account, store, partner_id)
+);
+
+-- 其他收支分类：request_no 为会计自定请求号（幂等键）；修订必须给出
+-- 同一流水上一次接受的请求号 prev_request_no。受理顺序即自增 id。
+-- period_id/voucher_id 在发布期间入账时回填（零变化修订 voucher_id 为 NULL）。
+CREATE TABLE IF NOT EXISTS gl_classification(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_no TEXT NOT NULL UNIQUE,
+    flow_id INTEGER NOT NULL,
+    bank_serial TEXT NOT NULL,
+    prev_request_no TEXT,
+    splits TEXT NOT NULL,                  -- JSON [{account, amount_cents}] 规范化
+    total_cents INTEGER NOT NULL,
+    fingerprint TEXT NOT NULL,
+    period_id INTEGER,
+    voucher_id INTEGER,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_gl_class_flow ON gl_classification(flow_id);
 """
 
 

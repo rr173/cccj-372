@@ -89,6 +89,10 @@ class ContractService:
         # 共享同一个一致的先后顺序；对账只读付款指令与回执状态，不写回。
         from .reconciliation import ReconService
         self.recon = ReconService(self.conn, self._lock)
+        # 银行资金会计入账同样复用连接与锁：期间发布、其他收支分类与
+        # 对账封账/付款回执共享同一个一致的先后顺序。
+        from .accounting import AccountingService
+        self.accounting = AccountingService(self.conn, self._lock)
 
     # ------------------------------------------------------------ 基础工具
 

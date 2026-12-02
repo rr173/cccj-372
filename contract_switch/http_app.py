@@ -49,6 +49,16 @@
   POST /reconciliation/flows|claims|withdrawals  同上，day 可放请求体；缺省取唯一开放日
   GET  /reconciliation/claims/{claim_no}    取回一次认领及其分摊
   GET  /reconciliation/overview             当前全局：开放日、扣款未认领、指令未核实、差异
+
+银行资金会计入账（JSON；主前缀 /accounting，另挂 /finance/accounting）
+  POST /accounting/periods             发布一期 {cutoff_day}（截止日须已封账；同截止日幂等）
+  GET  /accounting/periods             期间列表
+  GET  /accounting/periods/{cutoff_day}  取回已发布期间（凭证+各科目期初/发生/期末）
+  POST /accounting/classifications     其他收支分类/修订 {request_no, bank_serial, prev_request_no?, splits}
+  GET  /accounting/classifications[?bank_serial=]   分类列表（可按流水过滤）
+  GET  /accounting/classifications/{request_no}     取回一次分类及其入账凭证
+  GET  /accounting/vouchers/{voucher_no}  取回凭证分录与触发它的原始业务记录
+  GET  /accounting/accounts            科目表与最近一期期末余额（含门店付款明细账）
 """
 from __future__ import annotations
 
@@ -221,6 +231,10 @@ class _Handler(BaseHTTPRequestHandler):
         if self._route_reconciliation(method, path, data):
             return
 
+        # --- 银行资金会计入账（/accounting 及其同义前缀）---
+        if self._route_accounting(method, path, data):
+            return
+
         self._send_json(
             {"error": {"code": "not_found",
                        "message": f"没有匹配的路由: {method} {path}",
@@ -300,6 +314,72 @@ class _Handler(BaseHTTPRequestHandler):
         self._send_json(
             {"error": {"code": "not_found",
                        "message": f"没有匹配的对账路由: {method} {path}",
+                       "details": []}}, 404)
+        return True
+
+    # ---------------------------------------------------------- 会计入账路由
+
+    ACCT_PREFIXES = ("/accounting", "/finance/accounting")
+
+    def _route_accounting(self, method: str, path: str,
+                          data: dict[str, Any]) -> bool:
+        """匹配会计入账路由。命中前缀即由本方法负责响应并返回 True。"""
+        ac = self.service.accounting
+        rest: str | None = None
+        for prefix in self.ACCT_PREFIXES:
+            if path == prefix:
+                rest = "/"
+                break
+            if path.startswith(prefix + "/"):
+                rest = path[len(prefix):]
+                break
+        if rest is None:
+            return False
+
+        def match(pattern: str) -> re.Match[str] | None:
+            return re.fullmatch(pattern, rest or "")
+
+        def run(fn: Callable[[], Any],
+                status_fn: Callable[[Any], int] | None = None) -> bool:
+            self._run(fn, status_fn=status_fn)
+            return True
+
+        created_status = lambda r: 201 if r.get("created") else 200
+
+        # 期间发布与取回
+        if method == "POST" and rest == "/periods":
+            return run(lambda: ac.publish_period(data), created_status)
+        if method == "GET" and rest == "/periods":
+            return run(ac.list_periods)
+        m = match(r"/periods/([^/]+)")
+        if method == "GET" and m:
+            return run(lambda: ac.get_period(m.group(1)))
+
+        # 其他收支分类（提交/修订、按请求号或流水号取回）
+        if method == "POST" and rest == "/classifications":
+            return run(lambda: ac.submit_classification(data),
+                       created_status)
+        if method == "GET" and rest == "/classifications":
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            bank_serial = None
+            for pair in qs.split("&"):
+                if pair.startswith("bank_serial=") and len(pair) > 12:
+                    bank_serial = pair.split("=", 1)[1]
+            return run(lambda: ac.list_classifications(bank_serial))
+        m = match(r"/classifications/([^/]+)")
+        if method == "GET" and m:
+            return run(lambda: ac.get_classification(m.group(1)))
+
+        # 凭证与科目
+        m = match(r"/vouchers/([^/]+)")
+        if method == "GET" and m:
+            return run(lambda: ac.get_voucher(m.group(1)))
+        if method == "GET" and rest == "/accounts":
+            return run(ac.accounts_overview)
+
+        self._send_json(
+            {"error": {"code": "not_found",
+                       "message": f"没有匹配的会计路由: {method} {path}",
                        "details": []}}, 404)
         return True
 
